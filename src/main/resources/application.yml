@@ -1,0 +1,5 @@
+spring:
+  application:
+    name: ticketyard
+server:
+  port: 8080
