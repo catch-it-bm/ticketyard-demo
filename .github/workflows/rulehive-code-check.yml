@@ -3,16 +3,25 @@
 # Copy this file to .github/workflows/rulehive-code-check.yml in your repository. On every push
 # and pull request, RuleHive checks the code against your workspace's business rules, posts the
 # run under Code checks, and fails the build when the quality gate fails (an open blocker or
-# critical finding).
+# critical finding). On a pull request it also keeps one comment up to date with the gate and the
+# findings per rule, with the findings in the lines the pull request changes listed first.
 #
 # Setup, once (Settings -> Secrets and variables -> Actions):
-#   - Secret   RULEHIVE_API_KEY  your workspace's Validation key (rbk_val_...), made by a workspace
-#                                admin under Workspace admin -> API keys.
-#   - Variable RULEHIVE_URL      optional; your RuleHive server, default https://rulehive.eu
+#   - Secret   RULEHIVE_API_KEY     your workspace's Validation key (rbk_val_...), made by a
+#                                   workspace admin under Workspace admin -> API keys.
+#   - Variable RULEHIVE_URL         optional; your RuleHive server, default https://rulehive.eu
+#   - Variable RULEHIVE_PR_COMMENT  optional; set to off for no pull request comment. The job
+#                                   summary and the annotations on the changed files stay.
+#
+# Permissions: the job reads the code and, only to write its own pull request comment, may write
+# to pull requests. It never builds or runs the repository's code, so a pull request can't use
+# that permission. Pull requests from forks get no secrets and a read-only token from GitHub, so
+# RuleHive skips them with a notice; the check runs again on main after the merge.
 #
 # Each run is one code check (10 credits). RuleHive reads up to 400,000 characters of code per
-# run; build output, dependencies and binaries are left out.
-# Version 2026-12-08. The latest copy is at <your RuleHive server>/ci/rulehive-code-check.yml.
+# run; build output, dependencies and binaries are left out. Unchanged code against unchanged rules
+# repeats the earlier run without a new read.
+# Version 2026-12-08.2. The latest copy is at <your RuleHive server>/ci/rulehive-code-check.yml.
 name: RuleHive code check
 
 on:
@@ -29,21 +38,31 @@ jobs:
     name: Business rules (RuleHive)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write # only for the one RuleHive comment on the pull request
     steps:
       - uses: actions/checkout@v4
         with:
           # On a pull request, check the branch's own commit, so findings link to its lines.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Check the code against the business rules
+        id: check
         env:
           RULEHIVE_URL: ${{ vars.RULEHIVE_URL || 'https://rulehive.eu' }}
           RULEHIVE_API_KEY: ${{ secrets.RULEHIVE_API_KEY }}
           BRANCH: ${{ github.head_ref || github.ref_name }}
+          FROM_FORK: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
           url="${RULEHIVE_URL%/}"
           if [ -z "$RULEHIVE_API_KEY" ]; then
+            if [ "$FROM_FORK" = "true" ]; then
+              echo "::notice::Pull requests from forks get no secrets, so RuleHive can't check this one here. It checks the code again on main after the merge."
+              exit 0
+            fi
             echo "::error::Add the secret RULEHIVE_API_KEY: your workspace's Validation key from RuleHive (Workspace admin -> API keys)."
             exit 1
           fi
@@ -72,7 +91,8 @@ jobs:
           gate=$(jq -r .run.gate "$RUNNER_TEMP/run.json")
           report="$url/workspaces/$workspace/code-checks/$id"
 
-          # One annotation per finding, on its file and line: errors fail the gate.
+          # One annotation per finding, on its file and line: errors fail the gate. On a pull
+          # request, GitHub shows the ones in changed files next to the diff.
           jq -r '.findings[] | select(.state == "OPEN" or .state == "CONFIRMED") |
             (if .severity == "BLOCKER" or .severity == "CRITICAL" then "error"
              elif .severity == "MAJOR" then "warning" else "notice" end) as $level |
@@ -84,21 +104,130 @@ jobs:
             "$RUNNER_TEMP/run.json" | sed 's/^::\([a-z]*\),/::\1 /'
 
           {
-            echo "## RuleHive code check: quality gate $gate"
-            echo
-            jq -r '.summary // empty' "$RUNNER_TEMP/run.json"
-            echo
-            echo "| Rule | Severity | Kind | Finding | Where |"
-            echo "| --- | --- | --- | --- | --- |"
-            jq -r '.findings[] | select(.state == "OPEN" or .state == "CONFIRMED") |
-              "| \(.rule.id // "-") | \(.severity | ascii_downcase) | \(.kind | ascii_downcase | gsub("_"; " ")) | \(.title | gsub("\\|"; "/")) | " +
-              (if .url then "[\(.file):\(.lineStart // "")](\(.url))" elif .file then .file else "" end) + " |"' "$RUNNER_TEMP/run.json"
-            echo
-            echo "[Open the report in RuleHive]($report)"
-          } >> "$GITHUB_STEP_SUMMARY"
-
+            echo "gate=$gate"
+            echo "report=$report"
+            echo "workspace=$workspace"
+          } >> "$GITHUB_OUTPUT"
           echo "Report: $report"
-          if [ "$gate" != "PASSED" ]; then
-            echo "::error::RuleHive quality gate failed: the code may break business rules (blocker or critical findings). See $report"
+
+      - name: Report the findings
+        if: steps.check.outputs.gate != ''
+        continue-on-error: true # a missing comment must not change the build result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RULEHIVE_URL: ${{ vars.RULEHIVE_URL || 'https://rulehive.eu' }}
+          RULEHIVE_PR_COMMENT: ${{ vars.RULEHIVE_PR_COMMENT }}
+          PR: ${{ github.event.pull_request.number }}
+          GATE: ${{ steps.check.outputs.gate }}
+          REPORT: ${{ steps.check.outputs.report }}
+          WORKSPACE: ${{ steps.check.outputs.workspace }}
+        run: |
+          set -euo pipefail
+          url="${RULEHIVE_URL%/}"
+          marker="<!-- rulehive-code-check -->"
+
+          # On a pull request: the lines it adds or changes, per file (line 0 = the whole file,
+          # when GitHub gives no patch, as for a very large or renamed file).
+          echo '{}' > "$RUNNER_TEMP/changed.json"
+          if [ -n "$PR" ]; then
+            : > "$RUNNER_TEMP/changed.tsv"
+            for page in $(seq 1 30); do
+              gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100&page=$page" > "$RUNNER_TEMP/files.json"
+              count=$(jq length "$RUNNER_TEMP/files.json")
+              jq -r '.[] | select(.status != "removed") |
+                "F\t\(.filename)", (if .patch then (.patch | split("\n") | map("P\t" + .) | .[]) else "W" end)' \
+                "$RUNNER_TEMP/files.json" |
+                awk -F'\t' '
+                  $1 == "F" { file = substr($0, 3); next }
+                  $1 == "W" { print file "\t0"; next }
+                  { line = substr($0, 3) }
+                  line ~ /^@@/ { split(line, h, " "); sub(/^\+/, "", h[3]); split(h[3], n, ","); next_line = n[1] + 0; next }
+                  line ~ /^\+/ { print file "\t" next_line; next_line++; next }
+                  line ~ /^-/ || line ~ /^\\/ { next }
+                  { next_line++ }' >> "$RUNNER_TEMP/changed.tsv"
+              [ "$count" -eq 100 ] || break
+            done
+            jq -Rn '[inputs | split("\t") | {f: .[0], l: (.[1] | tonumber)}] | group_by(.f)
+              | map({key: .[0].f, value: map(.l)}) | from_entries' "$RUNNER_TEMP/changed.tsv" > "$RUNNER_TEMP/changed.json"
+          fi
+
+          # The same report for the pull request comment and the job summary. A finding counts as
+          # part of the pull request when its lines (give or take 3) touch a changed line.
+          render() {
+            jq -r --slurpfile changed "$RUNNER_TEMP/changed.json" --arg url "$url" --arg ws "$WORKSPACE" \
+              --arg report "$REPORT" --arg marker "$marker" --arg pr "$PR" \
+              --arg sha "$(git rev-parse --short HEAD)" --argjson limit "$1" '
+              $changed[0] as $c |
+              def esc: gsub("\\|"; "/") | gsub("\r"; "") | gsub("\n"; " ");
+              def icon: {BLOCKER: "🔴", CRITICAL: "🔴", MAJOR: "🟠", MINOR: "🟡", INFO: "⚪"}[.] // "⚪";
+              def inpr: .file as $f | ($c[$f // ""] // null) as $lines |
+                $lines != null and (.lineStart == null or ($lines | index(0)) != null or
+                  (.lineStart as $s | (.lineEnd // .lineStart) as $e | any($lines[]; . >= $s - 3 and . <= $e + 3)));
+              def where: if .url then " · [\(.file):\(.lineStart // "")](\(.url))" elif .file then " · `\(.file)`" else "" end;
+              def finding: "- \(.severity | icon) **\(.severity | ascii_downcase)** \(.kind | ascii_downcase | gsub("_"; " ")) · \(.title | esc)\(where)" +
+                "\n  <br>\(.message | esc)" + (if .suggestion then "<br>**Fix:** \(.suggestion | esc)" else "" end);
+              def rank: {BLOCKER: 0, CRITICAL: 1, MAJOR: 2, MINOR: 3, INFO: 4}[.severity] // 5;
+              def byrule: group_by(.rule.id // "~") | sort_by((.[0].rule == null), (map(rank) | min)) | map(
+                sort_by(rank) |
+                (.[0].rule) as $r |
+                (if $r then "**[\($r.id)](\($url)/workspaces/\($ws)/rules/\($r.id)) \($r.title | esc)**"
+                 + (if $r.status then " · _\($r.status)_" else "" end)
+                 else "**No rule**" end) + "\n" + (map(finding) | join("\n"))) | join("\n\n");
+              [.findings[] | select(.state == "OPEN" or .state == "CONFIRMED")] as $todo |
+              (if $pr != "" then [$todo[] | select(inpr)] else $todo end) as $mine |
+              (if $pr != "" then [$todo[] | select(inpr | not)] else [] end) as $rest |
+              (if .run.gate == "PASSED" then "✅" else "❌" end) as $mark |
+              [ $marker,
+                "### \($mark) RuleHive code check: quality gate \(.run.gate | ascii_downcase)",
+                "",
+                (.summary // empty),
+                "",
+                (if $pr != "" then
+                  "**\($mine | length)** in the lines this pull request changes · **\($rest | length)** elsewhere in the code"
+                  + (if .run.falsePositives > 0 then " · \(.run.falsePositives) marked false positive" else "" end)
+                else
+                  "**\($todo | length)** findings to look at"
+                  + (if .run.falsePositives > 0 then " · \(.run.falsePositives) marked false positive" else "" end)
+                end),
+                "",
+                (if ($mine | length) > 0 then
+                  (if $pr != "" then "#### In this pull request\n\n" else "" end) + ($mine | byrule) + "\n"
+                 else empty end),
+                (if ($rest | length) > 0 then
+                  if $limit then "<details><summary>\($rest | length) findings elsewhere in the code (not in the changed lines)</summary>\n\n" + ($rest | byrule) + "\n\n</details>\n"
+                  else "\($rest | length) more findings elsewhere in the code: see the report.\n" end
+                 else empty end),
+                "[Open the report in RuleHive](\($report)) · commit \($sha)"
+                + (if .run.gate == "FAILED" then " · the gate fails on open blocker or critical findings, anywhere in the code" else "" end)
+              ] | join("\n")' "$RUNNER_TEMP/run.json"
+          }
+          render true > "$RUNNER_TEMP/comment.md"
+          if [ "$(wc -c < "$RUNNER_TEMP/comment.md")" -gt 60000 ]; then
+            render false > "$RUNNER_TEMP/comment.md"
+          fi
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -z "$PR" ] || [ "$RULEHIVE_PR_COMMENT" = "off" ]; then
+            exit 0
+          fi
+          # One comment per pull request, edited on every push instead of adding a new one.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null \
+              || echo "::warning::Could not update the RuleHive comment on the pull request."
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null \
+              || echo "::warning::Could not comment on the pull request. Check that the workflow may write to pull requests."
+          fi
+
+      - name: Quality gate
+        if: always() && steps.check.outputs.gate != ''
+        env:
+          GATE: ${{ steps.check.outputs.gate }}
+          REPORT: ${{ steps.check.outputs.report }}
+        run: |
+          if [ "$GATE" != "PASSED" ]; then
+            echo "::error::RuleHive quality gate failed: the code may break business rules (blocker or critical findings). See $REPORT"
             exit 1
           fi
