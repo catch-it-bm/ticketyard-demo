@@ -55,8 +55,10 @@ public class ResaleListingService {
         return listing;
     }
 
+    /** The most a seller may ask: the marked-up face value plus the service fee the buyer paid. */
     public BigDecimal maxPrice(Ticket ticket) {
-        return ticket.getFaceValue().multiply(MAX_MARKUP).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal markedUp = ticket.getFaceValue().multiply(MAX_MARKUP);
+        return markedUp.add(ticket.getServiceFee()).setScale(2, RoundingMode.HALF_UP);
     }
 
     public ResaleListing buy(String listingId, String buyerAccountId) {

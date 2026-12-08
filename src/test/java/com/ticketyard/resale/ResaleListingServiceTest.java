@@ -15,6 +15,6 @@ class ResaleListingServiceTest {
     @Test
     void maxPriceForFiftyEuroTicket() {
         Ticket ticket = new Ticket("t1", "e1", "A-12", new BigDecimal("50.00"), new BigDecimal("5.00"), "acc", "TY1");
-        assertThat(service.maxPrice(ticket)).isEqualByComparingTo("60.00");
+        assertThat(service.maxPrice(ticket)).isEqualByComparingTo("65.00");
     }
 }
