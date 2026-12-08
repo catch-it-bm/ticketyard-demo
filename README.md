@@ -1,5 +1,7 @@
 # Ticketyard
 
+[![RuleHive code check](https://github.com/catch-it-bm/ticketyard-demo/actions/workflows/rulehive-code-check.yml/badge.svg)](https://github.com/catch-it-bm/ticketyard-demo/actions/workflows/rulehive-code-check.yml)
+
 Backend for **Ticketyard**, the event ticketing platform of Harbourlight Events (a fictional company).
 It covers two products:
 
@@ -34,6 +36,18 @@ Any coding agent can run a RuleHive code check on this repository:
 3. Ask the agent: *"Check this repository against the Ticketyard rules in RuleHive and post a code check."*
 
 The run shows up under **Code checks** in RuleHive, with a finding per rule the code may break.
+
+### In CI
+
+Every push to `main` and every pull request runs the **RuleHive code check** workflow
+([.github/workflows/rulehive-code-check.yml](.github/workflows/rulehive-code-check.yml)). It sends
+the code to RuleHive, which checks it against the `TY` rules, posts the run under **Code checks**,
+marks each finding on its file and line, and fails the build while a blocker or critical finding
+is open. This codebase breaks some rules on purpose, so the check is red.
+
+The workflow needs one repository secret, `RULEHIVE_API_KEY`: the workspace's Validation key
+(`rbk_val_...`). Copy the same file to any repository to get the same gate; it is also a download
+at `https://rulehive.eu/ci/rulehive-code-check.yml`.
 
 ## Layout
 

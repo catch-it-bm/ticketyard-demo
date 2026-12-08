@@ -1,0 +1,104 @@
+# RuleHive code check for GitHub Actions.
+#
+# Copy this file to .github/workflows/rulehive-code-check.yml in your repository. On every push
+# and pull request, RuleHive checks the code against your workspace's business rules, posts the
+# run under Code checks, and fails the build when the quality gate fails (an open blocker or
+# critical finding).
+#
+# Setup, once (Settings -> Secrets and variables -> Actions):
+#   - Secret   RULEHIVE_API_KEY  your workspace's Validation key (rbk_val_...), made by a workspace
+#                                admin under Workspace admin -> API keys.
+#   - Variable RULEHIVE_URL      optional; your RuleHive server, default https://rulehive.eu
+#
+# Each run is one code check (10 credits). RuleHive reads up to 400,000 characters of code per
+# run; build output, dependencies and binaries are left out.
+# Version 2026-12-08. The latest copy is at <your RuleHive server>/ci/rulehive-code-check.yml.
+name: RuleHive code check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rulehive:
+    name: Business rules (RuleHive)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # On a pull request, check the branch's own commit, so findings link to its lines.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Check the code against the business rules
+        env:
+          RULEHIVE_URL: ${{ vars.RULEHIVE_URL || 'https://rulehive.eu' }}
+          RULEHIVE_API_KEY: ${{ secrets.RULEHIVE_API_KEY }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          url="${RULEHIVE_URL%/}"
+          if [ -z "$RULEHIVE_API_KEY" ]; then
+            echo "::error::Add the secret RULEHIVE_API_KEY: your workspace's Validation key from RuleHive (Workspace admin -> API keys)."
+            exit 1
+          fi
+          auth="Authorization: Bearer $RULEHIVE_API_KEY"
+
+          workspace=$(curl -fsS -H "$auth" "$url/api/key" | jq -r .workspace)
+          commit=$(git rev-parse HEAD)
+          short=$(git rev-parse --short HEAD)
+          git archive --format=zip -o "$RUNNER_TEMP/code.zip" HEAD
+          echo "Checking $GITHUB_REPOSITORY@$short against the rules of workspace $workspace..."
+
+          status=$(curl -sS --max-time 840 -o "$RUNNER_TEMP/run.json" -w '%{http_code}' -H "$auth" \
+            -F "file=@$RUNNER_TEMP/code.zip;filename=${GITHUB_REPOSITORY#*/}.zip" \
+            --form-string "title=CI: $BRANCH @ $short" \
+            --form-string "repository=$GITHUB_REPOSITORY" \
+            --form-string "repositoryUrl=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --form-string "branch=$BRANCH" \
+            --form-string "commit=$commit" \
+            "$url/api/workspaces/$workspace/code-checks/run")
+          if [ "$status" != "201" ]; then
+            echo "::error::RuleHive answered $status: $(jq -r '.detail // .title // .' "$RUNNER_TEMP/run.json" 2>/dev/null || cat "$RUNNER_TEMP/run.json")"
+            exit 1
+          fi
+
+          id=$(jq -r .run.id "$RUNNER_TEMP/run.json")
+          gate=$(jq -r .run.gate "$RUNNER_TEMP/run.json")
+          report="$url/workspaces/$workspace/code-checks/$id"
+
+          # One annotation per finding, on its file and line: errors fail the gate.
+          jq -r '.findings[] | select(.state == "OPEN" or .state == "CONFIRMED") |
+            (if .severity == "BLOCKER" or .severity == "CRITICAL" then "error"
+             elif .severity == "MAJOR" then "warning" else "notice" end) as $level |
+            "::\($level)" +
+            (if .file then " file=\(.file)" + (if .lineStart then ",line=\(.lineStart)" else "" end) +
+              (if .lineEnd then ",endLine=\(.lineEnd)" else "" end) else "" end) +
+            ",title=\(.rule.id // "No rule") \(.title | gsub("[,:\n]"; " "))::" +
+            ((.message + (if .suggestion then " Fix: " + .suggestion else "" end)) | gsub("%"; "%25") | gsub("\r"; "") | gsub("\n"; "%0A"))' \
+            "$RUNNER_TEMP/run.json" | sed 's/^::\([a-z]*\),/::\1 /'
+
+          {
+            echo "## RuleHive code check: quality gate $gate"
+            echo
+            jq -r '.summary // empty' "$RUNNER_TEMP/run.json"
+            echo
+            echo "| Rule | Severity | Kind | Finding | Where |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.findings[] | select(.state == "OPEN" or .state == "CONFIRMED") |
+              "| \(.rule.id // "-") | \(.severity | ascii_downcase) | \(.kind | ascii_downcase | gsub("_"; " ")) | \(.title | gsub("\\|"; "/")) | " +
+              (if .url then "[\(.file):\(.lineStart // "")](\(.url))" elif .file then .file else "" end) + " |"' "$RUNNER_TEMP/run.json"
+            echo
+            echo "[Open the report in RuleHive]($report)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Report: $report"
+          if [ "$gate" != "PASSED" ]; then
+            echo "::error::RuleHive quality gate failed: the code may break business rules (blocker or critical findings). See $report"
+            exit 1
+          fi
